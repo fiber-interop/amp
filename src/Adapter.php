@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace FiberInterop\Amp;
 
 use Amp\CancelledException as AmpCancelled;
+use Amp\CompositeCancellation;
+use Amp\DeferredCancellation;
 use Amp\Future;
 use Amp\TimeoutCancellation;
 use Amp\TimeoutException as AmpTimeout;
@@ -26,22 +28,59 @@ final class Adapter implements \fiber\Adapter
 {
     public function __construct()
     {
+        $this->byFiber = new \WeakMap();
+        $this->byHandle = new \WeakMap();
         // Per-scope superglobals: make Revolt activate the current \Scope whenever it hands control to user code.
         // Idempotent; skipped if a decorator is installed already (also another adapter's) or the loop is running.
         ActivatingDriver::install();
     }
 
+    /** @var \WeakMap<\Fiber, object{abort: ?\Closure}> the task state of each fiber started by go() / service() */
+    private \WeakMap $byFiber;
+    /** @var \WeakMap<Future, object{abort: ?\Closure}> the task state of each handle go() / service() returned */
+    private \WeakMap $byHandle;
+
     public function go(\Closure $f): object
     {
         // The api has already wrapped $f so it runs in the scope captured at go().
-        return \Amp\async($f);
+        return $this->spawn($f);
     }
 
     public function service(\Closure $f): object
     {
         // A plain Amp\async() task. The api's run() waits only for its own (non-service) tasks, so a sleeping service
         // does not hold run() open and no unreference() of its watchers is needed (example 20).
-        return \Amp\async($f);
+        return $this->spawn($f);
+    }
+
+    private function spawn(\Closure $f): Future
+    {
+        $state = new class { public ?\Closure $abort = null; };
+        $future = \Amp\async(function () use ($f, $state) {
+            $this->byFiber[\Fiber::getCurrent()] = $state;
+            return $f();
+        });
+        $this->byHandle[$future] = $state;
+        return $future;
+    }
+
+    /** Register how to abort the current task's wait, or clear it (null). Not a task (or an in-place wait): no-op. */
+    private function setAbort(?\Closure $abort): void
+    {
+        $fiber = \Fiber::getCurrent();
+        if ($fiber !== null && isset($this->byFiber[$fiber])) {
+            $this->byFiber[$fiber]->abort = $abort;
+        }
+    }
+
+    /**
+     * Cancel what $task, a Future go() or service() returned, is suspended in (sleep(), await(), readable(), writable())
+     * by throwing $reason, the same object, into it. Each such wait registers its abort in setAbort(). A task that is
+     * not in one of these waits (or waits in place from a foreign fiber) is left alone.
+     */
+    public function cancel(object $task, \fiber\CancelledException $reason): void
+    {
+        ($this->byHandle[$task]->abort ?? null)?->__invoke($reason);
     }
 
     public function canAwait(object $o): bool
@@ -78,16 +117,24 @@ final class Adapter implements \fiber\Adapter
 
     private function awaitFuture(Future $future, float $timeout): mixed
     {
-        $cancellation = $timeout === \PHP_FLOAT_MAX ? null : new TimeoutCancellation($timeout);
+        $timer = $timeout === \PHP_FLOAT_MAX ? null : new TimeoutCancellation($timeout);
+        $deferred = new DeferredCancellation();
+        $this->setAbort(static fn(\Throwable $reason) => $deferred->cancel($reason));
+        $cancellation = $timer === null ? $deferred->getCancellation() : new CompositeCancellation($timer, $deferred->getCancellation());
         try {
             return $future->await($cancellation);
         } catch (AmpCancelled $e) {
+            if ($deferred->isCancelled() && $e->getPrevious() instanceof \fiber\CancelledException) {
+                throw $e->getPrevious(); // fiber\cancel()'s reason
+            }
             // Our own TimeoutCancellation fired: the future is left running. (Until Amp's exceptions implement the
             // fiber\ interfaces, translate; a CancelledException the future itself failed with is wrapped likewise.)
-            if ($cancellation !== null && $cancellation->isRequested() && $e->getPrevious() instanceof AmpTimeout) {
+            if ($timer !== null && $timer->isRequested() && $e->getPrevious() instanceof AmpTimeout) {
                 throw new Timeout(\sprintf('Timed out after %.3fs', $timeout), 0, $e);
             }
             throw new Cancelled($e->getMessage(), 0, $e);
+        } finally {
+            $this->setAbort(null);
         }
     }
 
@@ -99,7 +146,15 @@ final class Adapter implements \fiber\Adapter
     private function doSleep(float $seconds): void
     {
         if ($this->canSuspend()) {
-            \Amp\delay(\max(0.0, $seconds));
+            $deferred = new DeferredCancellation();
+            $this->setAbort(static fn(\Throwable $reason) => $deferred->cancel($reason));
+            try {
+                \Amp\delay(\max(0.0, $seconds), cancellation: $deferred->getCancellation());
+            } catch (AmpCancelled $e) {
+                throw $e->getPrevious() instanceof \fiber\CancelledException ? $e->getPrevious() : $e;
+            } finally {
+                $this->setAbort(null);
+            }
             return;
         }
         $this->wait(static function (\Closure $settle) use ($seconds) {
@@ -247,7 +302,12 @@ final class Adapter implements \fiber\Adapter
         if (!$done) {
             if ($suspension !== null) {
                 $suspended = true;
-                $suspension->suspend();
+                $this->setAbort(static fn(\Throwable $reason) => $scoped(false, $reason));
+                try {
+                    $suspension->suspend();
+                } finally {
+                    $this->setAbort(null);
+                }
             } else {
                 $this->driveInPlace($done, $nested);
             }

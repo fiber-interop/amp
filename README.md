@@ -35,6 +35,7 @@ The api functions throw `NotInRunException` outside `run()`.
 | `await(then-able)` | `then()` callbacks, suspended through Revolt |
 | `sleep($s)` | `Amp\delay($s)` |
 | `readable()` / `writable()` | `EventLoop::onReadable/onWritable` + `Suspension`, one watcher per wait, timeout via `EventLoop::delay` |
+| `cancel($task, $reason)` | the task's current wait is aborted with a per-wait `DeferredCancellation` (`await(Future)`, `sleep()` via `Amp\delay(cancellation:)`) or by settling the Suspension wait (`readable()`/`writable()`); the wait throws `$reason` itself. The abort is kept in a `WeakMap` keyed by the task's fiber, found through the `Future` |
 | `canAwait($o)` | `Amp\Future` or any object with `then()` |
 | unawaited failure | Amp's own: an unobserved failed `Future` reports to the Revolt error handler when it is destroyed |
 
@@ -105,7 +106,7 @@ No work is done per callback, per suspend or per loop iteration.
 - `go()`'s awaitable is an `Amp\Future`, which has no `then()`: other adapters (Revolt, ReactPHP) can only await it if
   their `canAwait()` knows `Amp\Future` (the fiber-interop/revolt adapter does).
 - `fiber-interop/revolt` and this package both drive Revolt; install only one adapter (or call `fiber\setup()`).
-- Nothing here cancels a running task; Amp's `Cancellation` objects stay the tool for that, inside the task.
+- `cancel()` aborts a task's current wait only; it does not stop a task that is running or waiting in place from a foreign fiber (the api then throws the reason at the task's next wait). Amp's `Cancellation` objects stay the tool for cancelling work inside the task.
 
 ## Tests
 
